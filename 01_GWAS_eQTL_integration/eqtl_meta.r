@@ -12,7 +12,9 @@ library(metafor)
 
 # -------------------------
 # 1) Load per-study eQTL summary statistics
-#    Required columns (per file): rsID, Gene, beta, se, p
+#    Required columns (per file): rsID, Gene, beta, se, p, alt, ref
+#    All input eQTL summary statistics have been
+#    pre-harmonized for consistent effect-allele coding.
 # -------------------------
 
 # pathogen_NC_2022
@@ -126,10 +128,91 @@ final$fdr <- p.adjust(final$Meta_Pval, method = "fdr")
 # -------------------------
 # 7) Filter by GWAS-significant, risk-increasing SNPs
 # -------------------------
-gwas <- as.data.frame(fread("NG_2021_JT.ma"))
-gwas_risk <- gwas[gwas$p_value < 5e-8 & gwas$beta > 0, "rsID"]
+gwas <- as.data.frame(
+  fread("NG_2021_JT.ma")
+)
 
-final_gwas <- final[final$rsID %in% gwas_risk, ]
-final_gwas_sig <- final_gwas[final_gwas$fdr < 0.05 & final_gwas$Meta_Beta > 0, ]
+# Define GWAS alleles
+gwas$ref <- gwas$other_allele
+gwas$alt <- gwas$effect_allele
 
-write.csv(final_gwas_sig, "CD4T_eqtl_meta_results_GWASrisk.csv", row.names = FALSE)
+# Retain genome-wide significant SNPs
+gwas_selected <- gwas %>%
+  filter(p_value < 5e-8) %>%
+  select(
+    rsID,
+    GWAS_alt = alt,
+    GWAS_ref = ref,
+    GWAS_beta = beta,
+    GWAS_p = p_value
+  )
+
+comp <- function(x) {
+  chartr("ATCG", "TAGC", toupper(x))
+}
+
+dat <- final %>%
+  mutate(
+    alt = toupper(alt_p1),
+    ref = toupper(ref_p1)
+  ) %>%
+  inner_join(gwas_selected, by = "rsID") %>%
+  mutate(
+    GWAS_alt = toupper(GWAS_alt),
+    GWAS_ref = toupper(GWAS_ref),
+
+    status = case_when(
+
+      alt == GWAS_alt &
+        ref == GWAS_ref ~ "match",
+
+      alt == GWAS_ref &
+        ref == GWAS_alt ~ "swap",
+
+      comp(alt) == GWAS_alt &
+        comp(ref) == GWAS_ref ~ "strand",
+
+      comp(alt) == GWAS_ref &
+        comp(ref) == GWAS_alt ~ "strand_swap",
+
+      TRUE ~ "mismatch"
+    ),
+
+    flip = status %in% c("swap", "strand_swap")
+  )
+
+# Exclude ambiguous palindromic SNPs
+dat <- dat %>%
+  filter(
+    !is.na(status),
+    status != "mismatch",
+    !(paste0(alt, ref) %in% c("AT", "TA", "CG", "GC"))
+  ) %>%
+  mutate(
+    Meta_Beta_harmonized = ifelse(
+      flip,
+      -Meta_Beta,
+      Meta_Beta
+    )
+  )
+
+# -------------------------
+# 8) Identify T1D risk eGenes
+# -------------------------
+
+final_gwas_sig <- dat %>%
+  filter(
+    GWAS_beta > 0,
+    Meta_Beta_harmonized > 0,
+    fdr < 0.05
+  )
+
+# -------------------------
+# 9) Export results
+# -------------------------
+
+write.csv(
+  final_gwas_sig,
+  "CD4T_eqtl_meta_results_GWASrisk.csv",
+  row.names = FALSE
+)
